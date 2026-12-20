@@ -6,6 +6,7 @@ import { ActivityIndicator, StyleSheet, Text, TouchableOpacity, View } from 'rea
 import 'react-native-reanimated';
 
 import { AuthScreen } from '@/components/AuthScreen';
+import { SpotifyDock } from '@/components/SpotifyBar';
 import { AuthProvider, useAuth } from '@/lib/auth-context';
 
 export const unstable_settings = {
@@ -35,16 +36,21 @@ function AppGate() {
   }
 
   return (
-    <View style={{ flex: 1, backgroundColor: '#07090C' }}>
+    <View style={styles.shell}>
       {banner ? (
         <TouchableOpacity style={styles.banner} onPress={clearBanner} activeOpacity={0.85}>
           <Text style={styles.bannerText}>{banner}</Text>
         </TouchableOpacity>
       ) : null}
-      <Stack>
-        <Stack.Screen name="(tabs)" options={{ headerShown: false }} />
-        <Stack.Screen name="modal" options={{ presentation: 'modal', title: 'Modal' }} />
-      </Stack>
+      <View style={styles.mainArea}>
+        <Stack screenOptions={{ headerShown: false, contentStyle: { backgroundColor: '#07090C' } }}>
+          <Stack.Screen name="(tabs)" />
+          <Stack.Screen name="workout-active" />
+          <Stack.Screen name="exercise/[id]" />
+          <Stack.Screen name="modal" options={{ presentation: 'modal', title: 'Modal' }} />
+        </Stack>
+      </View>
+      <SpotifyDock />
     </View>
   );
 }
@@ -61,6 +67,8 @@ export default function RootLayout() {
 }
 
 const styles = StyleSheet.create({
+  shell: { flex: 1, backgroundColor: '#07090C' },
+  mainArea: { flex: 1, minHeight: 0 },
   center: { flex: 1, backgroundColor: '#07090C', justifyContent: 'center', alignItems: 'center', gap: 12 },
   loadingText: { color: '#8B949E', fontSize: 14, fontWeight: '600' },
   banner: {

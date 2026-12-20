@@ -1,4 +1,5 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
+import { useRouter } from 'expo-router';
 import React, { useMemo, useState } from 'react';
 import {
   ActivityIndicator,
@@ -22,6 +23,7 @@ import {
 } from '@/lib/data';
 
 export default function LibraryScreen() {
+  const router = useRouter();
   const { user, addExercise, updateExercise, deleteExercise, updateProfile } = useAuth();
   const [query, setQuery] = useState('');
   const [category, setCategory] = useState<'All' | MuscleCategory>('All');
@@ -287,20 +289,25 @@ export default function LibraryScreen() {
         const isHidden = hiddenIds.includes(ex.id);
         return (
           <View key={ex.id} style={[styles.card, isHidden && { opacity: 0.45 }]}>
-            <Image source={getExerciseThumb(ex)} style={styles.thumb} />
-            <View style={{ flex: 1 }}>
-              <View style={styles.cardTop}>
-                <Text style={styles.exTitle}>{ex.title}</Text>
-                {isCustom ? <Text style={styles.customBadge}>CUSTOM</Text> : null}
+            <TouchableOpacity
+              style={{ flex: 1, flexDirection: 'row', alignItems: 'center', gap: 12 }}
+              onPress={() => router.push(`/exercise/${ex.id}` as never)}
+              activeOpacity={0.85}>
+              <Image source={getExerciseThumb(ex)} style={styles.thumb} />
+              <View style={{ flex: 1 }}>
+                <View style={styles.cardTop}>
+                  <Text style={styles.exTitle}>{ex.title}</Text>
+                  {isCustom ? <Text style={styles.customBadge}>CUSTOM</Text> : null}
+                </View>
+                <Text style={styles.exMeta}>
+                  {ex.muscle} · {ex.sets_reps} · {ex.type}
+                  {ex.seated ? ' · seated' : ''}
+                </Text>
+                <Text style={styles.exDetails} numberOfLines={2}>
+                  {ex.details}
+                </Text>
               </View>
-              <Text style={styles.exMeta}>
-                {ex.muscle} · {ex.sets_reps} · {ex.type}
-                {ex.seated ? ' · seated' : ''}
-              </Text>
-              <Text style={styles.exDetails} numberOfLines={2}>
-                {ex.details}
-              </Text>
-            </View>
+            </TouchableOpacity>
             <View style={styles.cardActions}>
               {isCustom ? (
                 <>

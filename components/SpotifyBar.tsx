@@ -1,6 +1,15 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
 import React, { useCallback, useEffect, useState } from 'react';
-import { Image, Platform, StyleSheet, Text, TextInput, TouchableOpacity, View } from 'react-native';
+import {
+  Image,
+  Platform,
+  StyleSheet,
+  Text,
+  TextInput,
+  TouchableOpacity,
+  useWindowDimensions,
+  View,
+} from 'react-native';
 import { useAuth } from '@/lib/auth-context';
 import {
   controlSpotify,
@@ -13,8 +22,11 @@ import {
   startSpotifyLogin,
 } from '@/lib/spotify';
 
-export function SpotifyBar() {
+export function SpotifyDock() {
   const { user, updateProfile } = useAuth();
+  const { width } = useWindowDimensions();
+  const isDesktop = width >= 768;
+
   const [connected, setConnected] = useState(Boolean(getSpotifyTokens()));
   const [showSetup, setShowSetup] = useState(false);
   const [clientId, setClientId] = useState(
@@ -28,7 +40,7 @@ export function SpotifyBar() {
       const t = await fetchSpotifyPlayback();
       setTrack(t);
     } catch {
-      // ignore transient network errors
+      // ignore transient errors
     }
   }, []);
 
@@ -72,147 +84,157 @@ export function SpotifyBar() {
     }
   };
 
-  if (!connected) {
-    return (
-      <View style={styles.card}>
+  return (
+    <View style={[styles.dock, isDesktop ? styles.dockDesktop : styles.dockMobile]}>
+      {showSetup && !connected && (
+        <View style={styles.setupDrawer}>
+          <Text style={styles.hint}>
+            100% local PKCE (no cloud server). Add{' '}
+            <Text style={styles.mono}>
+              {typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:8787'}
+            </Text>{' '}
+            as Redirect URI in Spotify Developer Dashboard:
+          </Text>
+          <View style={styles.inputRow}>
+            <TextInput
+              style={styles.input}
+              placeholder="Paste Spotify Client ID..."
+              placeholderTextColor="#6E7681"
+              value={clientId}
+              onChangeText={setClientId}
+            />
+            <TouchableOpacity style={styles.connectBtn} onPress={connect}>
+              <Text style={styles.connectBtnText}>GO</Text>
+            </TouchableOpacity>
+          </View>
+          {err ? <Text style={styles.err}>{err}</Text> : null}
+        </View>
+      )}
+
+      {!connected ? (
         <View style={styles.row}>
           <View style={styles.left}>
-            <Ionicons name="musical-notes" size={20} color="#1DB954" />
-            <View>
-              <Text style={styles.title}>SPOTIFY CONTROL (100% LOCAL)</Text>
-              <Text style={styles.sub}>Direct browser-to-Spotify PKCE · zero cloud servers</Text>
-            </View>
+            <Ionicons name="musical-notes" size={18} color="#1DB954" />
+            <Text style={styles.title} numberOfLines={1}>
+              Spotify · 100% Local
+            </Text>
           </View>
           <TouchableOpacity style={styles.setupBtn} onPress={() => setShowSetup((s) => !s)}>
-            <Text style={styles.setupBtnText}>{showSetup ? 'Close' : 'Connect'}</Text>
+            <Text style={styles.setupBtnText}>{showSetup ? 'Close' : 'Connect Spotify'}</Text>
           </TouchableOpacity>
         </View>
-
-        {showSetup && (
-          <View style={styles.setupBox}>
-            <Text style={styles.hint}>
-              100% local: create a free app at developer.spotify.com, add{' '}
-              <Text style={styles.mono}>{typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:8787'}</Text>{' '}
-              as Redirect URI, and paste your Client ID below:
-            </Text>
-            <View style={styles.inputRow}>
-              <TextInput
-                style={styles.input}
-                placeholder="Spotify Client ID..."
-                placeholderTextColor="#6E7681"
-                value={clientId}
-                onChangeText={setClientId}
-              />
-              <TouchableOpacity style={styles.connectBtn} onPress={connect}>
-                <Text style={styles.connectBtnText}>AUTHORIZE</Text>
-              </TouchableOpacity>
+      ) : (
+        <View style={styles.row}>
+          <View style={[styles.left, { flex: 1 }]}>
+            {track?.cover_url ? (
+              <Image source={{ uri: track.cover_url }} style={styles.cover} />
+            ) : (
+              <View style={styles.coverPlaceholder}>
+                <Ionicons name="musical-note" size={16} color="#1DB954" />
+              </View>
+            )}
+            <View style={{ flex: 1 }}>
+              <Text style={styles.trackName} numberOfLines={1}>
+                {track ? track.name : 'Nothing playing'}
+              </Text>
+              <Text style={styles.sub} numberOfLines={1}>
+                {track ? `${track.artist} · ${track.device_name}` : '100% local PKCE'}
+              </Text>
             </View>
-            {err ? <Text style={styles.err}>{err}</Text> : null}
           </View>
-        )}
-      </View>
-    );
-  }
-
-  return (
-    <View style={styles.card}>
-      <View style={styles.row}>
-        <View style={[styles.left, { flex: 1 }]}>
-          {track?.cover_url ? (
-            <Image source={{ uri: track.cover_url }} style={styles.cover} />
-          ) : (
-            <View style={styles.coverPlaceholder}>
-              <Ionicons name="musical-note" size={20} color="#1DB954" />
-            </View>
-          )}
-          <View style={{ flex: 1 }}>
-            <Text style={styles.trackName} numberOfLines={1}>
-              {track ? track.name : 'Nothing playing on Spotify'}
-            </Text>
-            <Text style={styles.sub} numberOfLines={1}>
-              {track ? `${track.artist} · ${track.device_name}` : 'Start a track on Spotify · 100% local PKCE'}
-            </Text>
+          <View style={styles.controls}>
+            <TouchableOpacity onPress={() => act('previous')} style={styles.ctrlBtn}>
+              <Ionicons name="play-skip-back" size={15} color="#F0F6FC" />
+            </TouchableOpacity>
+            <TouchableOpacity
+              onPress={() => act(track?.is_playing ? 'pause' : 'play')}
+              style={[styles.ctrlBtn, styles.playBtn]}>
+              <Ionicons name={track?.is_playing ? 'pause' : 'play'} size={15} color="#07090C" />
+            </TouchableOpacity>
+            <TouchableOpacity onPress={() => act('next')} style={styles.ctrlBtn}>
+              <Ionicons name="play-skip-forward" size={15} color="#F0F6FC" />
+            </TouchableOpacity>
+            <TouchableOpacity
+              onPress={() => {
+                disconnectSpotify();
+                setConnected(false);
+                setTrack(null);
+              }}
+              style={styles.ctrlBtn}>
+              <Ionicons name="close" size={15} color="#6E7681" />
+            </TouchableOpacity>
           </View>
         </View>
-        <View style={styles.controls}>
-          <TouchableOpacity onPress={() => act('previous')} style={styles.ctrlBtn}>
-            <Ionicons name="play-skip-back" size={18} color="#F0F6FC" />
-          </TouchableOpacity>
-          <TouchableOpacity
-            onPress={() => act(track?.is_playing ? 'pause' : 'play')}
-            style={[styles.ctrlBtn, styles.playBtn]}>
-            <Ionicons name={track?.is_playing ? 'pause' : 'play'} size={18} color="#07090C" />
-          </TouchableOpacity>
-          <TouchableOpacity onPress={() => act('next')} style={styles.ctrlBtn}>
-            <Ionicons name="play-skip-forward" size={18} color="#F0F6FC" />
-          </TouchableOpacity>
-          <TouchableOpacity
-            onPress={() => {
-              disconnectSpotify();
-              setConnected(false);
-              setTrack(null);
-            }}
-            style={styles.ctrlBtn}>
-            <Ionicons name="close-circle-outline" size={18} color="#6E7681" />
-          </TouchableOpacity>
-        </View>
-      </View>
-      {err ? <Text style={styles.err}>{err}</Text> : null}
+      )}
+      {connected && err ? <Text style={styles.err}>{err}</Text> : null}
     </View>
   );
 }
 
 const styles = StyleSheet.create({
-  card: {
-    backgroundColor: '#11151C',
-    borderRadius: 16,
-    padding: 12,
-    borderWidth: 1,
-    borderColor: '#1F2633',
-    borderLeftWidth: 4,
-    borderLeftColor: '#1DB954',
-    marginBottom: 12,
+  dock: {
+    backgroundColor: '#0D1117',
+    borderTopWidth: 1,
+    borderTopColor: '#1F2633',
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+  },
+  dockDesktop: {
+    paddingHorizontal: 22,
+    paddingVertical: 10,
+  },
+  dockMobile: {
+    paddingHorizontal: 12,
+    paddingVertical: 7,
   },
   row: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 10 },
-  left: { flexDirection: 'row', alignItems: 'center', gap: 10 },
-  title: { color: '#F0F6FC', fontSize: 12, fontWeight: '900', letterSpacing: 0.6 },
-  sub: { color: '#8B949E', fontSize: 11, marginTop: 1 },
+  left: { flexDirection: 'row', alignItems: 'center', gap: 10, minWidth: 0 },
+  title: { color: '#E6EDF3', fontSize: 12, fontWeight: '800' },
+  sub: { color: '#8B949E', fontSize: 11 },
   setupBtn: {
     backgroundColor: '#1DB954',
-    paddingHorizontal: 14,
-    paddingVertical: 7,
-    borderRadius: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: 16,
   },
-  setupBtnText: { color: '#07090C', fontWeight: '900', fontSize: 12 },
-  setupBox: { marginTop: 10, gap: 8 },
-  hint: { color: '#8B949E', fontSize: 11, lineHeight: 16 },
+  setupBtnText: { color: '#07090C', fontWeight: '900', fontSize: 11 },
+  setupDrawer: {
+    backgroundColor: '#11151C',
+    borderRadius: 12,
+    padding: 10,
+    marginBottom: 8,
+    borderWidth: 1,
+    borderColor: '#1DB954',
+    gap: 6,
+  },
+  hint: { color: '#8B949E', fontSize: 11, lineHeight: 15 },
   mono: { color: '#00E676', fontWeight: '700' },
-  inputRow: { flexDirection: 'row', gap: 8 },
+  inputRow: { flexDirection: 'row', gap: 6 },
   input: {
     flex: 1,
     backgroundColor: '#07090C',
     borderWidth: 1,
     borderColor: '#252E3D',
-    borderRadius: 10,
-    color: '#F0F6FC',
-    paddingHorizontal: 12,
-    paddingVertical: 8,
-    fontSize: 13,
-  },
-  connectBtn: { backgroundColor: '#1DB954', borderRadius: 10, paddingHorizontal: 14, justifyContent: 'center' },
-  connectBtnText: { color: '#07090C', fontWeight: '900', fontSize: 12 },
-  cover: { width: 42, height: 42, borderRadius: 8 },
-  coverPlaceholder: {
-    width: 42,
-    height: 42,
     borderRadius: 8,
-    backgroundColor: '#07090C',
+    color: '#F0F6FC',
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    fontSize: 12,
+  },
+  connectBtn: { backgroundColor: '#1DB954', borderRadius: 8, paddingHorizontal: 14, justifyContent: 'center' },
+  connectBtnText: { color: '#07090C', fontWeight: '900', fontSize: 12 },
+  cover: { width: 36, height: 36, borderRadius: 6 },
+  coverPlaceholder: {
+    width: 36,
+    height: 36,
+    borderRadius: 6,
+    backgroundColor: '#161B22',
     alignItems: 'center',
     justifyContent: 'center',
   },
   trackName: { color: '#F0F6FC', fontSize: 13, fontWeight: '800' },
   controls: { flexDirection: 'row', alignItems: 'center', gap: 6 },
-  ctrlBtn: { padding: 7, borderRadius: 8, backgroundColor: '#1C2330' },
+  ctrlBtn: { padding: 7, borderRadius: 16, backgroundColor: '#161B22' },
   playBtn: { backgroundColor: '#1DB954' },
-  err: { color: '#FF6B6B', fontSize: 11, marginTop: 6 },
+  err: { color: '#FF6B6B', fontSize: 11, marginTop: 4 },
 });
