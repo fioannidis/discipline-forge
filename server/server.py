@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """DisciplineForge Local Persistence Server.
 
-Standard-library Python HTTP server that provides:
-1. File-backed user accounts, workouts, habits, XP/streaks, and achievements
-   persisted atomically in `data/users/<username>.json`.
-2. PBKDF2-HMAC-SHA256 password hashing and HMAC-SHA256 session tokens.
-3. Static hosting for the exported Expo Web app (`dist/`), plus CORS for Expo dev.
+Standard-library Python HTTP server providing:
+1. File-backed user accounts, workouts, habits, XP/streaks, achievements,
+   custom exercises, and post-workout progress photos in `data/`.
+2. Anti-breach protection: PBKDF2-HMAC-SHA256 passwords, 5-attempt account
+   lockout (15 min), security event log, and revocable HMAC-SHA256 tokens.
+3. Static hosting for the exported Expo Web app (`dist/`), plus CORS.
 """
 import argparse
 import base64
@@ -26,18 +27,28 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA_DIR = os.environ.get("DISCIPLINEFORGE_DATA", os.path.join(ROOT, "data"))
 DIST_DIR = os.path.join(ROOT, "dist")
-MAX_BODY = 2 * 1024 * 1024
+MAX_BODY = 8 * 1024 * 1024  # 8 MiB to support local progress photo uploads
+MAX_PHOTO_BYTES = 5 * 1024 * 1024
+MAX_FAILED_ATTEMPTS = 5
+LOCKOUT_SECONDS = 15 * 60
 USER_RE = re.compile(r"^[a-zA-Z0-9_-]{3,24}$")
 LOCK = threading.RLock()
 
 ACHIEVEMENTS = [
-    {"id": "first_forge", "title": "First Forge", "desc": "Complete your first workout.", "icon": "flame", "xp": 50},
-    {"id": "iron_three", "title": "3-Day Streak", "desc": "Train 3 days in a row.", "icon": "zap", "xp": 100},
-    {"id": "uncommon_seven", "title": "Uncommon 7", "desc": "Hit a 7-day workout streak.", "icon": "shield", "xp": 250},
-    {"id": "ten_sessions", "title": "Callused Mind", "desc": "Complete 10 total workouts.", "icon": "award", "xp": 200},
-    {"id": "habit_spark", "title": "Daily Discipline", "desc": "Check off 3 habits in a single day.", "icon": "check-circle", "xp": 75},
-    {"id": "xp_500", "title": "Taking Souls", "desc": "Reach 500 total XP.", "icon": "trending-up", "xp": 100},
-    {"id": "xp_1500", "title": "Stay Hard", "desc": "Reach 1,500 total XP.", "icon": "crown", "xp": 300},
+    {"id": "first_forge", "title": "First Forge", "desc": "Complete your first workout.", "category": "Strength", "xp": 50, "target": 1},
+    {"id": "five_sessions", "title": "Iron Habit", "desc": "Complete 5 total workouts.", "category": "Strength", "xp": 120, "target": 5},
+    {"id": "ten_sessions", "title": "Callused Mind", "desc": "Complete 10 total workouts.", "category": "Strength", "xp": 200, "target": 10},
+    {"id": "twentyfive_sessions", "title": "Who's Gonna Carry", "desc": "Complete 25 total workouts.", "category": "Strength", "xp": 500, "target": 25},
+    {"id": "iron_three", "title": "3-Day Streak", "desc": "Train 3 days in a row.", "category": "Consistency", "xp": 100, "target": 3},
+    {"id": "uncommon_seven", "title": "Uncommon 7", "desc": "Hit a 7-day workout streak.", "category": "Consistency", "xp": 250, "target": 7},
+    {"id": "thirty_savage", "title": "30-Day Savage", "desc": "Hit a 30-day workout streak.", "category": "Consistency", "xp": 1000, "target": 30},
+    {"id": "habit_spark", "title": "Daily Discipline", "desc": "Check off 3 habits in one day.", "category": "Discipline", "xp": 75, "target": 3},
+    {"id": "habit_iron", "title": "Relentless Routine", "desc": "Log 14 total habit check-offs.", "category": "Discipline", "xp": 150, "target": 14},
+    {"id": "self_made", "title": "Self-Made", "desc": "Add a custom exercise to your library.", "category": "Mindset", "xp": 50, "target": 1},
+    {"id": "photographer", "title": "Proof of Work", "desc": "Upload a post-workout progress photo.", "category": "Mindset", "xp": 75, "target": 1},
+    {"id": "xp_500", "title": "Taking Souls", "desc": "Reach 500 total XP.", "category": "XP", "xp": 100, "target": 500},
+    {"id": "xp_1500", "title": "Stay Hard", "desc": "Reach 1,500 total XP.", "category": "XP", "xp": 300, "target": 1500},
+    {"id": "xp_5000", "title": "Uncommon Amongst Uncommon", "desc": "Reach 5,000 total XP.", "category": "XP", "xp": 750, "target": 5000},
 ]
 
 DEFAULT_HABITS = [
@@ -56,8 +67,13 @@ def _yesterday():
     return (datetime.date.today() - datetime.timedelta(days=1)).isoformat()
 
 
+def _now_iso():
+    return datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+
 def _ensure_dirs():
     os.makedirs(os.path.join(DATA_DIR, "users"), exist_ok=True)
+    os.makedirs(os.path.join(DATA_DIR, "uploads"), exist_ok=True)
 
 
 def _get_secret():
@@ -82,16 +98,17 @@ def _hash_password(password, salt_hex=None):
 
 def _verify_password(password, stored):
     try:
-        salt_hex, dk_hex = stored.split(":", 1)
+        salt_hex, _ = stored.split(":", 1)
     except ValueError:
         return False
-    expected = _hash_password(password, salt_hex)
-    return hmac.compare_digest(expected, stored)
+    return hmac.compare_digest(_hash_password(password, salt_hex), stored)
 
 
-def _make_token(username):
+def _make_token(username, token_version=1):
     exp = int(time.time()) + 30 * 86400
-    payload = base64.urlsafe_b64encode(json.dumps({"u": username, "exp": exp}).encode("utf-8")).decode("ascii")
+    payload = base64.urlsafe_b64encode(
+        json.dumps({"u": username, "exp": exp, "tv": token_version}).encode("utf-8")
+    ).decode("ascii")
     sig = hmac.new(_get_secret(), payload.encode("ascii"), hashlib.sha256).hexdigest()
     return f"{payload}.{sig}"
 
@@ -108,7 +125,9 @@ def _verify_token(token):
         if data.get("exp", 0) < time.time():
             return None
         u = data.get("u", "")
-        return u if USER_RE.match(u) else None
+        if not USER_RE.match(u):
+            return None
+        return u, int(data.get("tv", 1))
     except Exception:
         return None
 
@@ -122,7 +141,15 @@ def _load_user(username):
     if not os.path.exists(p):
         return None
     with open(p, "r", encoding="utf-8") as fh:
-        return json.load(fh)
+        u = json.load(fh)
+    # Backfill defaults for older user files
+    u.setdefault("token_version", 1)
+    u.setdefault("security", {"failed_attempts": 0, "locked_until": 0, "last_login": None, "events": []})
+    u.setdefault("photos", [])
+    u.setdefault("custom_exercises", [])
+    u["profile"].setdefault("hidden_exercises", [])
+    u["profile"].setdefault("spotify_client_id", "")
+    return u
 
 
 def _save_user(user):
@@ -134,11 +161,24 @@ def _save_user(user):
     os.replace(tmp, p)
 
 
+def _record_security_event(user, kind, detail=""):
+    sec = user.setdefault("security", {"failed_attempts": 0, "locked_until": 0, "last_login": None, "events": []})
+    sec["events"].insert(0, {"type": kind, "detail": detail, "at": _now_iso()})
+    sec["events"] = sec["events"][:20]
+
+
 def _new_user(username, password_hash, display_name=None):
     return {
         "username": username.lower(),
         "password_hash": password_hash,
-        "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "token_version": 1,
+        "created_at": _now_iso(),
+        "security": {
+            "failed_attempts": 0,
+            "locked_until": 0,
+            "last_login": _now_iso(),
+            "events": [{"type": "account_created", "detail": "Local profile initialized", "at": _now_iso()}],
+        },
         "profile": {
             "display_name": (display_name or username).strip()[:32] or username,
             "focus": "arms_hypertrophy",
@@ -151,11 +191,40 @@ def _new_user(username, password_hash, display_name=None):
             "current_streak": 0,
             "best_streak": 0,
             "last_workout_date": None,
+            "hidden_exercises": [],
+            "spotify_client_id": "",
         },
         "habits": [dict(h, dates=list(h["dates"])) for h in DEFAULT_HABITS],
         "workouts": [],
         "custom_exercises": [],
+        "photos": [],
         "achievements": [],
+    }
+
+
+def _progress_map(user):
+    p = user["profile"]
+    today = _today()
+    today_habits = sum(1 for h in user["habits"] if today in h.get("dates", []))
+    total_habits = sum(len(h.get("dates", [])) for h in user["habits"])
+    best_streak = max(p.get("current_streak", 0), p.get("best_streak", 0))
+    w_count = len(user["workouts"])
+    xp = p.get("xp", 0)
+    return {
+        "first_forge": w_count,
+        "five_sessions": w_count,
+        "ten_sessions": w_count,
+        "twentyfive_sessions": w_count,
+        "iron_three": best_streak,
+        "uncommon_seven": best_streak,
+        "thirty_savage": best_streak,
+        "habit_spark": today_habits,
+        "habit_iron": total_habits,
+        "self_made": len(user.get("custom_exercises", [])),
+        "photographer": len(user.get("photos", [])),
+        "xp_500": xp,
+        "xp_1500": xp,
+        "xp_5000": xp,
     }
 
 
@@ -163,25 +232,16 @@ def _evaluate_achievements(user):
     unlocked_ids = {a["id"] for a in user["achievements"]}
     newly = []
     p = user["profile"]
-    today = _today()
-    today_habits = sum(1 for h in user["habits"] if today in h.get("dates", []))
-
-    checks = {
-        "first_forge": len(user["workouts"]) >= 1,
-        "iron_three": p.get("current_streak", 0) >= 3 or p.get("best_streak", 0) >= 3,
-        "uncommon_seven": p.get("current_streak", 0) >= 7 or p.get("best_streak", 0) >= 7,
-        "ten_sessions": len(user["workouts"]) >= 10,
-        "habit_spark": today_habits >= 3,
-        "xp_500": p.get("xp", 0) >= 500,
-        "xp_1500": p.get("xp", 0) >= 1500,
-    }
-    now = datetime.datetime.now(datetime.timezone.utc).isoformat()
-    for ach in ACHIEVEMENTS:
-        if ach["id"] not in unlocked_ids and checks.get(ach["id"]):
-            entry = {"id": ach["id"], "title": ach["title"], "unlocked_at": now}
-            user["achievements"].append(entry)
-            p["xp"] = p.get("xp", 0) + ach["xp"]
-            newly.append(ach)
+    # Iterate twice so XP from one achievement can unlock an XP-tier achievement
+    for _ in range(2):
+        prog = _progress_map(user)
+        now = _now_iso()
+        for ach in ACHIEVEMENTS:
+            if ach["id"] not in unlocked_ids and prog.get(ach["id"], 0) >= ach["target"]:
+                user["achievements"].append({"id": ach["id"], "title": ach["title"], "unlocked_at": now})
+                unlocked_ids.add(ach["id"])
+                p["xp"] = p.get("xp", 0) + ach["xp"]
+                newly.append(ach)
     return newly
 
 
@@ -189,15 +249,24 @@ def _public_user(user):
     xp = user["profile"].get("xp", 0)
     level = (xp // 250) + 1
     next_level_xp = level * 250
+    prog = _progress_map(user)
+    sec = user.get("security", {})
     return {
         "username": user["username"],
         "created_at": user.get("created_at"),
         "profile": dict(user["profile"], level=level, next_level_xp=next_level_xp),
+        "security": {
+            "last_login": sec.get("last_login"),
+            "failed_attempts": sec.get("failed_attempts", 0),
+            "max_attempts": MAX_FAILED_ATTEMPTS,
+            "events": sec.get("events", [])[:8],
+        },
         "habits": user["habits"],
         "workouts": user["workouts"],
         "custom_exercises": user.get("custom_exercises", []),
+        "photos": user.get("photos", []),
         "achievements": user["achievements"],
-        "achievement_catalog": ACHIEVEMENTS,
+        "achievement_catalog": [dict(a, progress=min(a["target"], prog.get(a["id"], 0))) for a in ACHIEVEMENTS],
     }
 
 
@@ -216,7 +285,7 @@ class Handler(BaseHTTPRequestHandler):
     def _cors(self):
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
 
     def _send_json(self, code, payload):
         body = json.dumps(payload).encode("utf-8")
@@ -231,7 +300,7 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, OSError):
             pass
 
-    def _send_file(self, path):
+    def _send_file(self, path, cache_control=None):
         ctype, _ = mimetypes.guess_type(path)
         with open(path, "rb") as fh:
             data = fh.read()
@@ -240,6 +309,8 @@ class Handler(BaseHTTPRequestHandler):
             self._cors()
             self.send_header("Content-Type", ctype or "application/octet-stream")
             self.send_header("Content-Length", str(len(data)))
+            if cache_control:
+                self.send_header("Cache-Control", cache_control)
             self.end_headers()
             self.wfile.write(data)
         except (BrokenPipeError, ConnectionResetError, OSError):
@@ -252,11 +323,18 @@ class Handler(BaseHTTPRequestHandler):
         raw = self.rfile.read(n) if n > 0 else b"{}"
         return json.loads(raw.decode("utf-8"))
 
-    def _auth_username(self):
+    def _auth_user(self, query_token=None):
         hdr = self.headers.get("Authorization") or ""
-        if hdr.startswith("Bearer "):
-            return _verify_token(hdr[7:].strip())
-        return None
+        tok = hdr[7:].strip() if hdr.startswith("Bearer ") else (query_token or "")
+        parsed = _verify_token(tok)
+        if not parsed:
+            return None
+        uname, tv = parsed
+        with LOCK:
+            user = _load_user(uname)
+        if not user or user.get("token_version", 1) != tv:
+            return None
+        return uname
 
     def do_OPTIONS(self):
         try:
@@ -268,25 +346,36 @@ class Handler(BaseHTTPRequestHandler):
             pass
 
     def do_GET(self):
-        path = urllib.parse.urlsplit(self.path).path
+        u = urllib.parse.urlsplit(self.path)
+        path = u.path
+        qs = urllib.parse.parse_qs(u.query)
         if path == "/api/health":
-            return self._send_json(200, {"ok": True, "app": "DisciplineForge", "version": "2.0.0"})
+            return self._send_json(200, {"ok": True, "app": "DisciplineForge", "version": "2.1.0"})
+
+        m_up = re.match(r"^/api/uploads/([a-zA-Z0-9_-]+)/([a-zA-Z0-9_.-]+)$", path)
+        if m_up:
+            qtok = qs.get("token", [None])[0]
+            uname = self._auth_user(query_token=qtok)
+            if not uname or uname != m_up.group(1):
+                return self._send_json(401, {"error": "unauthorized"})
+            base = os.path.normpath(os.path.join(DATA_DIR, "uploads", uname))
+            fpath = os.path.normpath(os.path.join(base, m_up.group(2)))
+            if not fpath.startswith(base) or not os.path.isfile(fpath):
+                return self._send_json(404, {"error": "not found"})
+            return self._send_file(fpath, cache_control="private, max-age=86400")
 
         if path.startswith("/api/"):
-            uname = self._auth_username()
+            uname = self._auth_user()
             if not uname:
                 return self._send_json(401, {"error": "unauthorized"})
             with LOCK:
                 user = _load_user(uname)
             if not user:
                 return self._send_json(404, {"error": "user not found"})
-            if path == "/api/me":
-                return self._send_json(200, _public_user(user))
-            if path == "/api/export":
+            if path in ("/api/me", "/api/export"):
                 return self._send_json(200, _public_user(user))
             return self._send_json(404, {"error": "not found"})
 
-        # Static Expo Web bundle (dist/)
         if os.path.isdir(DIST_DIR):
             rel = path.lstrip("/") or "index.html"
             candidate = os.path.normpath(os.path.join(DIST_DIR, rel))
@@ -295,7 +384,7 @@ class Handler(BaseHTTPRequestHandler):
             index_file = os.path.join(DIST_DIR, "index.html")
             if os.path.isfile(index_file):
                 return self._send_file(index_file)
-        return self._send_json(200, {"ok": True, "message": "DisciplineForge API running. Build web bundle with `npx expo export --platform web`."})
+        return self._send_json(200, {"ok": True, "message": "DisciplineForge API running."})
 
     def do_POST(self):
         path = urllib.parse.urlsplit(self.path).path
@@ -318,16 +407,43 @@ class Handler(BaseHTTPRequestHandler):
                     return self._send_json(409, {"error": "username already exists"})
                 user = _new_user(username, _hash_password(password), data.get("display_name"))
                 _save_user(user)
-            return self._send_json(201, {"token": _make_token(username), "user": _public_user(user)})
+            return self._send_json(201, {"token": _make_token(username, 1), "user": _public_user(user)})
 
         if path == "/api/auth/login":
             username = (data.get("username") or "").strip().lower()
             password = data.get("password") or ""
             with LOCK:
                 user = _load_user(username)
-            if not user or not _verify_password(password, user.get("password_hash", "")):
-                return self._send_json(401, {"error": "invalid username or password"})
-            return self._send_json(200, {"token": _make_token(username), "user": _public_user(user)})
+                if not user:
+                    return self._send_json(401, {"error": "invalid username or password"})
+                sec = user.setdefault("security", {"failed_attempts": 0, "locked_until": 0, "events": []})
+                now = time.time()
+                if sec.get("locked_until", 0) > now:
+                    rem = int(sec["locked_until"] - now)
+                    return self._send_json(423, {
+                        "error": f"Account locked due to failed attempts. Try again in {max(1, rem // 60)}m ({rem}s).",
+                        "locked_seconds": rem,
+                    })
+                if not _verify_password(password, user.get("password_hash", "")):
+                    sec["failed_attempts"] = sec.get("failed_attempts", 0) + 1
+                    _record_security_event(user, "failed_login", f"Attempt {sec['failed_attempts']}/{MAX_FAILED_ATTEMPTS}")
+                    if sec["failed_attempts"] >= MAX_FAILED_ATTEMPTS:
+                        sec["locked_until"] = now + LOCKOUT_SECONDS
+                        _record_security_event(user, "account_locked", f"Locked for {LOCKOUT_SECONDS // 60}m")
+                        _save_user(user)
+                        return self._send_json(423, {
+                            "error": f"Too many failed attempts. Account locked for {LOCKOUT_SECONDS // 60} minutes.",
+                            "locked_seconds": LOCKOUT_SECONDS,
+                        })
+                    _save_user(user)
+                    rem_tries = MAX_FAILED_ATTEMPTS - sec["failed_attempts"]
+                    return self._send_json(401, {"error": f"Invalid credentials ({rem_tries} attempts left before lockout)"})
+                sec["failed_attempts"] = 0
+                sec["locked_until"] = 0
+                sec["last_login"] = _now_iso()
+                _record_security_event(user, "login_success", "Signed in")
+                _save_user(user)
+            return self._send_json(200, {"token": _make_token(username, user["token_version"]), "user": _public_user(user)})
 
         if path == "/api/auth/demo":
             username = "athlete"
@@ -336,9 +452,10 @@ class Handler(BaseHTTPRequestHandler):
                 if not user:
                     user = _new_user(username, _hash_password(secrets.token_hex(16)), "Local Athlete")
                     _save_user(user)
-            return self._send_json(200, {"token": _make_token(username), "user": _public_user(user)})
+                tv = user.get("token_version", 1)
+            return self._send_json(200, {"token": _make_token(username, tv), "user": _public_user(user)})
 
-        uname = self._auth_username()
+        uname = self._auth_user()
         if not uname:
             return self._send_json(401, {"error": "unauthorized"})
 
@@ -347,12 +464,22 @@ class Handler(BaseHTTPRequestHandler):
             if not user:
                 return self._send_json(404, {"error": "user not found"})
 
+            if path == "/api/auth/logout-all":
+                user["token_version"] = user.get("token_version", 1) + 1
+                _record_security_event(user, "sessions_revoked", "All active tokens invalidated")
+                _save_user(user)
+                return self._send_json(200, {"ok": True})
+
             if path == "/api/profile":
                 p = user["profile"]
                 if "display_name" in data:
                     p["display_name"] = str(data["display_name"]).strip()[:32] or p["display_name"]
                 if "focus" in data:
                     p["focus"] = str(data["focus"]).strip()[:40] or p["focus"]
+                if "spotify_client_id" in data:
+                    p["spotify_client_id"] = str(data["spotify_client_id"]).strip()[:64]
+                if "hidden_exercises" in data and isinstance(data["hidden_exercises"], list):
+                    p["hidden_exercises"] = [str(x)[:40] for x in data["hidden_exercises"]]
                 if "constraints" in data and isinstance(data["constraints"], dict):
                     c = data["constraints"]
                     if "seated_only" in c:
@@ -386,7 +513,7 @@ class Handler(BaseHTTPRequestHandler):
                 entry = {
                     "id": "w_" + secrets.token_hex(6),
                     "date": today,
-                    "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                    "timestamp": _now_iso(),
                     "title": title,
                     "exercises": exercises,
                     "duration_sec": duration_sec,
@@ -419,45 +546,136 @@ class Handler(BaseHTTPRequestHandler):
                 title = str(data.get("title") or "").strip()[:60]
                 if not title:
                     return self._send_json(400, {"error": "habit title required"})
-                h = {"id": "h_" + secrets.token_hex(4), "title": title, "dates": []}
-                user["habits"].append(h)
+                user["habits"].append({"id": "h_" + secrets.token_hex(4), "title": title, "dates": []})
                 _save_user(user)
                 return self._send_json(201, {"user": _public_user(user)})
 
             if path == "/api/exercises":
-                title = str(data.get("title") or "").strip()[:50]
+                title = str(data.get("title") or "").strip()[:60]
                 if not title:
                     return self._send_json(400, {"error": "exercise title required"})
                 ex = {
                     "id": "ex_" + secrets.token_hex(4),
                     "title": title,
-                    "type": data.get("type") if data.get("type") in ("machine", "dumbbell", "bodyweight", "cable") else "dumbbell",
+                    "type": data.get("type") if data.get("type") in ("machine", "dumbbell", "bodyweight", "cable", "barbell") else "dumbbell",
                     "seated": bool(data.get("seated", True)),
-                    "sets_reps": str(data.get("sets_reps") or "3x12")[:24],
-                    "muscle": str(data.get("muscle") or "General")[:24],
-                    "details": str(data.get("details") or "Controlled eccentric, full range of motion.")[:200],
+                    "sets_reps": str(data.get("sets_reps") or "3 x 12")[:24],
+                    "muscle": str(data.get("muscle") or "General")[:32],
+                    "details": str(data.get("details") or "Controlled eccentric, full range of motion.")[:240],
+                    "image_url": str(data.get("image_url") or "")[:300],
                 }
                 user.setdefault("custom_exercises", []).append(ex)
+                newly = _evaluate_achievements(user)
                 _save_user(user)
-                return self._send_json(201, {"user": _public_user(user)})
+                return self._send_json(201, {"user": _public_user(user), "newly_unlocked": newly})
+
+            if path == "/api/photos":
+                raw_b64 = str(data.get("image_b64") or "")
+                m = re.match(r"^data:image/(png|jpeg|jpg|webp);base64,(.+)$", raw_b64, re.S)
+                if not m:
+                    return self._send_json(400, {"error": "invalid image format (PNG, JPG, or WEBP data URL required)"})
+                ext = "jpg" if m.group(1) in ("jpeg", "jpg") else m.group(1)
+                try:
+                    img_bytes = base64.b64decode(m.group(2), validate=True)
+                except Exception:
+                    return self._send_json(400, {"error": "corrupt base64 image"})
+                if len(img_bytes) > MAX_PHOTO_BYTES:
+                    return self._send_json(400, {"error": "photo exceeds 5 MiB limit"})
+                pid = "ph_" + secrets.token_hex(6)
+                udir = os.path.join(DATA_DIR, "uploads", uname)
+                os.makedirs(udir, exist_ok=True)
+                fname = f"{pid}.{ext}"
+                with open(os.path.join(udir, fname), "wb") as fh:
+                    fh.write(img_bytes)
+                entry = {
+                    "id": pid,
+                    "filename": fname,
+                    "url": f"/api/uploads/{uname}/{fname}",
+                    "caption": str(data.get("caption") or "Post-Workout Check-in")[:140],
+                    "date": _today(),
+                    "created_at": _now_iso(),
+                }
+                user.setdefault("photos", []).insert(0, entry)
+                newly = _evaluate_achievements(user)
+                _save_user(user)
+                return self._send_json(201, {"user": _public_user(user), "photo": entry, "newly_unlocked": newly})
 
         return self._send_json(404, {"error": "not found"})
 
-    def do_DELETE(self):
+    def do_PUT(self):
         path = urllib.parse.urlsplit(self.path).path
-        uname = self._auth_username()
+        uname = self._auth_user()
         if not uname:
             return self._send_json(401, {"error": "unauthorized"})
-        m = re.match(r"^/api/habits/([A-Za-z0-9_-]+)$", path)
+        try:
+            data = self._read_json()
+        except Exception:
+            return self._send_json(400, {"error": "invalid json"})
+        m = re.match(r"^/api/exercises/([A-Za-z0-9_-]+)$", path)
         if m:
-            hid = m.group(1)
+            ex_id = m.group(1)
             with LOCK:
                 user = _load_user(uname)
                 if not user:
                     return self._send_json(404, {"error": "user not found"})
-                user["habits"] = [h for h in user["habits"] if h["id"] != hid]
+                ex = next((x for x in user.get("custom_exercises", []) if x["id"] == ex_id), None)
+                if not ex:
+                    return self._send_json(404, {"error": "custom exercise not found"})
+                for field in ("title", "sets_reps", "muscle", "details", "image_url"):
+                    if field in data:
+                        ex[field] = str(data[field]).strip()[:240]
+                if "type" in data and data["type"] in ("machine", "dumbbell", "bodyweight", "cable", "barbell"):
+                    ex["type"] = data["type"]
+                if "seated" in data:
+                    ex["seated"] = bool(data["seated"])
                 _save_user(user)
                 return self._send_json(200, {"user": _public_user(user)})
+        return self._send_json(404, {"error": "not found"})
+
+    def do_DELETE(self):
+        path = urllib.parse.urlsplit(self.path).path
+        uname = self._auth_user()
+        if not uname:
+            return self._send_json(401, {"error": "unauthorized"})
+
+        m_hab = re.match(r"^/api/habits/([A-Za-z0-9_-]+)$", path)
+        if m_hab:
+            with LOCK:
+                user = _load_user(uname)
+                if not user:
+                    return self._send_json(404, {"error": "user not found"})
+                user["habits"] = [h for h in user["habits"] if h["id"] != m_hab.group(1)]
+                _save_user(user)
+                return self._send_json(200, {"user": _public_user(user)})
+
+        m_ex = re.match(r"^/api/exercises/([A-Za-z0-9_-]+)$", path)
+        if m_ex:
+            with LOCK:
+                user = _load_user(uname)
+                if not user:
+                    return self._send_json(404, {"error": "user not found"})
+                user["custom_exercises"] = [x for x in user.get("custom_exercises", []) if x["id"] != m_ex.group(1)]
+                _save_user(user)
+                return self._send_json(200, {"user": _public_user(user)})
+
+        m_ph = re.match(r"^/api/photos/([A-Za-z0-9_-]+)$", path)
+        if m_ph:
+            with LOCK:
+                user = _load_user(uname)
+                if not user:
+                    return self._send_json(404, {"error": "user not found"})
+                ph = next((x for x in user.get("photos", []) if x["id"] == m_ph.group(1)), None)
+                if ph:
+                    fp = os.path.join(DATA_DIR, "uploads", uname, ph["filename"])
+                    if os.path.exists(fp):
+                        try:
+                            os.remove(fp)
+                        except OSError:
+                            pass
+                    user["photos"] = [x for x in user["photos"] if x["id"] != m_ph.group(1)]
+                    _save_user(user)
+                return self._send_json(200, {"user": _public_user(user)})
+
         return self._send_json(404, {"error": "not found"})
 
 

@@ -90,7 +90,60 @@ class TestDisciplineForgeServer(unittest.TestCase):
             "title": "Preacher Curl", "type": "dumbbell", "seated": True, "sets_reps": "4x10"
         }, token=token)
         self.assertEqual(st_e, 201)
+        ex_id = e["user"]["custom_exercises"][-1]["id"]
         self.assertEqual(e["user"]["custom_exercises"][-1]["title"], "Preacher Curl")
+        self.assertTrue(any(a["id"] == "self_made" for a in e["newly_unlocked"]))
+
+        # Edit & delete custom exercise
+        st_u, u = self.req("PUT", f"/api/exercises/{ex_id}", {"sets_reps": "5x8"}, token=token)
+        self.assertEqual(st_u, 200)
+        self.assertEqual(u["user"]["custom_exercises"][-1]["sets_reps"], "5x8")
+        st_d, d = self.req("DELETE", f"/api/exercises/{ex_id}", token=token)
+        self.assertEqual(st_d, 200)
+        self.assertFalse(any(x["id"] == ex_id for x in d["user"]["custom_exercises"]))
+
+    def test_anti_breach_lockout_and_session_revocation(self):
+        _, reg = self.req("POST", "/api/auth/register", {"username": "lockuser", "password": "goodpassword"})
+        token = reg["token"]
+        for i in range(4):
+            st, _ = self.req("POST", "/api/auth/login", {"username": "lockuser", "password": "bad"})
+            self.assertEqual(st, 401)
+        st5, lock_body = self.req("POST", "/api/auth/login", {"username": "lockuser", "password": "bad"})
+        self.assertEqual(st5, 423)
+        self.assertGreater(lock_body["locked_seconds"], 0)
+        # Even right password is blocked while locked
+        st_right, _ = self.req("POST", "/api/auth/login", {"username": "lockuser", "password": "goodpassword"})
+        self.assertEqual(st_right, 423)
+
+        # Revoke all sessions
+        st_rev, _ = self.req("POST", "/api/auth/logout-all", {}, token=token)
+        self.assertEqual(st_rev, 200)
+        st_after, _ = self.req("GET", "/api/me", token=token)
+        self.assertEqual(st_after, 401)
+
+    def test_photo_upload_and_delete(self):
+        _, demo = self.req("POST", "/api/auth/demo", {})
+        token = demo["token"]
+        # 1x1 transparent PNG
+        tiny_png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
+        st, res = self.req("POST", "/api/photos", {"image_b64": tiny_png, "caption": "Post pump"}, token=token)
+        self.assertEqual(st, 201)
+        pid = res["photo"]["id"]
+        self.assertTrue(any(a["id"] == "photographer" for a in res["newly_unlocked"]))
+
+        # Fetch uploaded image
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        try:
+            c.request("GET", f"{res['photo']['url']}?token={token}")
+            r = c.getresponse()
+            self.assertEqual(r.status, 200)
+            self.assertTrue(r.read().startswith(b"\x89PNG"))
+        finally:
+            c.close()
+
+        st_del, del_res = self.req("DELETE", f"/api/photos/{pid}", token=token)
+        self.assertEqual(st_del, 200)
+        self.assertFalse(any(p["id"] == pid for p in del_res["user"]["photos"]))
 
 
 if __name__ == "__main__":

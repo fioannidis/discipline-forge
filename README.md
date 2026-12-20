@@ -11,10 +11,11 @@ A local-first workout, daily discipline, and mindset tracker built with **Expo (
 
 ## Features
 
-- **Local Accounts & Persistence**: Register, sign in, or use the 1-click **Local Athlete** profile. Passwords use salted PBKDF2-HMAC-SHA256, sessions use HMAC-SHA256 tokens, and all state is atomically saved to `data/users/<username>.json` so your progress survives every restart.
-- **Constraint-Aware Forge Tab**: Smart workout filtering (`Seated-Only Mode`, `Allowed Machines`, and `Primary Focus`), live session timer, exercise check-offs, session notes, and custom exercise creation.
-- **Daily Discipline Habits**: Track daily habits with `+10 XP` per check, custom habit creation, and persistent completion history.
-- **XP, Streaks & Achievements**: Earn XP from workouts and habits, level up, maintain daily streaks, and unlock 7 achievement badges (*First Forge*, *3-Day Streak*, *Uncommon 7*, *Callused Mind*, *Daily Discipline*, *Taking Souls*, *Stay Hard*).
+- **Local Accounts & Anti-Breach Security**: Register, sign in, or use the 1-click **Local Athlete** profile. Passwords use salted PBKDF2-HMAC-SHA256, accounts automatically lock for 15 minutes after 5 failed login attempts, sessions can be revoked globally, and all state is atomically saved to `data/users/<username>.json`.
+- **100% Local Spotify Control**: Connect directly from your browser to Spotify using OAuth 2.0 PKCE (zero external servers) to see what’s playing and control Play/Pause/Next/Previous while you train.
+- **Lyfta-Style Exercise Library**: 20+ built-in exercises with muscle-group thumbnails, search bar, category filters, live online search via `wger.de`, and full Create/Edit/Delete/Hide support.
+- **Post-Workout Progress Photos**: Upload check-in photos after your session, stored locally in `data/uploads/` and displayed in your private Progress Gallery.
+- **XP, Streaks & 14 Achievements**: Earn XP from workouts, habits, custom exercises, and check-in photos, with live progress bars across 14 achievements.
 - **Goggins Mindset & Stickers**: Custom dark/neon sticker cards, quotes, **Speak Quote** (Web Speech API), clip search links, and an **Accountability Mirror** prompt.
 - **JSON Backup**: Export your full profile, workouts, habits, and achievements as JSON anytime.
 

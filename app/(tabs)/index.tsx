@@ -1,7 +1,8 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Image,
+  Platform,
   ScrollView,
   StyleSheet,
   Text,
@@ -9,8 +10,9 @@ import {
   TouchableOpacity,
   View,
 } from 'react-native';
+import { SpotifyBar } from '@/components/SpotifyBar';
 import { useAuth } from '@/lib/auth-context';
-import { BUILTIN_EXERCISES, Exercise, filterExercises, GOGGINS_CARDS } from '@/lib/data';
+import { BUILTIN_EXERCISES, Exercise, filterExercises, getExerciseThumb, GOGGINS_CARDS } from '@/lib/data';
 
 function formatTimer(sec: number): string {
   const m = Math.floor(sec / 60);
@@ -19,17 +21,17 @@ function formatTimer(sec: number): string {
 }
 
 export default function ForgeScreen() {
-  const { user, logWorkout, addExercise } = useAuth();
+  const { user, logWorkout, uploadPhoto } = useAuth();
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [running, setRunning] = useState(false);
   const [elapsed, setElapsed] = useState(0);
   const [notes, setNotes] = useState('');
   const [saving, setSaving] = useState(false);
-  const [showAdd, setShowAdd] = useState(false);
-  const [newTitle, setNewTitle] = useState('');
-  const [newSets, setNewSets] = useState('4 x 12');
-  const [newMuscle, setNewMuscle] = useState('Arms');
-  const [newSeated, setNewSeated] = useState(true);
+  const [justFinished, setJustFinished] = useState(false);
+  const [photoCaption, setPhotoCaption] = useState('');
+  const [uploadingPhoto, setUploadingPhoto] = useState(false);
+  const [photoErr, setPhotoErr] = useState<string | null>(null);
+  const fileRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     if (!running) return;
@@ -38,12 +40,12 @@ export default function ForgeScreen() {
   }, [running]);
 
   const allExercises = useMemo<Exercise[]>(() => {
-    return [...BUILTIN_EXERCISES, ...(user?.custom_exercises || [])];
+    return [...(user?.custom_exercises || []), ...BUILTIN_EXERCISES];
   }, [user?.custom_exercises]);
 
   const filtered = useMemo(() => {
     if (!user) return [];
-    return filterExercises(allExercises, user.profile.constraints);
+    return filterExercises(allExercises, user.profile.constraints, user.profile.hidden_exercises);
   }, [allExercises, user]);
 
   if (!user) return null;
@@ -72,23 +74,37 @@ export default function ForgeScreen() {
       setElapsed(0);
       setSelectedIds([]);
       setNotes('');
+      setJustFinished(true);
     } finally {
       setSaving(false);
     }
   };
 
-  const handleAddExercise = async () => {
-    if (!newTitle.trim()) return;
-    await addExercise({
-      title: newTitle.trim(),
-      type: 'dumbbell',
-      seated: newSeated,
-      sets_reps: newSets.trim() || '3 x 12',
-      muscle: newMuscle.trim() || 'General',
-      details: 'Custom exercise added to your local forge.',
-    });
-    setNewTitle('');
-    setShowAdd(false);
+  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setPhotoErr(null);
+    if (file.size > 5 * 1024 * 1024) {
+      setPhotoErr('Photo must be under 5 MB.');
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = async () => {
+      const result = typeof reader.result === 'string' ? reader.result : '';
+      if (!result) return;
+      setUploadingPhoto(true);
+      try {
+        await uploadPhoto(result, photoCaption.trim() || `${profile.focus.replace('_', ' ')} check-in`);
+        setPhotoCaption('');
+        setJustFinished(false);
+      } catch (err: unknown) {
+        setPhotoErr(err instanceof Error ? err.message : 'Upload failed');
+      } finally {
+        setUploadingPhoto(false);
+        if (fileRef.current) fileRef.current.value = '';
+      }
+    };
+    reader.readAsDataURL(file);
   };
 
   return (
@@ -119,6 +135,9 @@ export default function ForgeScreen() {
           <View style={[styles.xpBarFill, { width: `${pct}%` }]} />
         </View>
       </View>
+
+      {/* 100% Local Spotify Control */}
+      <SpotifyBar />
 
       {/* Daily Goggins Strip */}
       <View style={styles.quoteCard}>
@@ -158,55 +177,45 @@ export default function ForgeScreen() {
         onChangeText={setNotes}
       />
 
-      {/* Exercise List Header */}
-      <View style={styles.sectionHeader}>
-        <Text style={styles.sectionTitle}>TODAY&apos;S FORGE ({filtered.length})</Text>
-        <TouchableOpacity style={styles.addBtn} onPress={() => setShowAdd((s) => !s)}>
-          <Ionicons name={showAdd ? 'close' : 'add'} size={16} color="#00E676" />
-          <Text style={styles.addBtnText}>{showAdd ? 'Cancel' : 'Add Exercise'}</Text>
-        </TouchableOpacity>
-      </View>
-
-      {showAdd && (
-        <View style={styles.addForm}>
-          <TextInput
-            style={styles.formInput}
-            placeholder="Exercise name (e.g. Concentration Curl)"
-            placeholderTextColor="#6E7681"
-            value={newTitle}
-            onChangeText={setNewTitle}
-          />
-          <View style={styles.formRow}>
+      {/* Post-Workout Progress Photo Upload */}
+      {Platform.OS === 'web' && (
+        <View style={[styles.photoCard, justFinished && styles.photoCardHighlight]}>
+          <View style={{ flex: 1 }}>
+            <Text style={styles.photoTitle}>
+              {justFinished ? 'SESSION COMPLETE — LOG YOUR PROOF!' : 'POST-WORKOUT CHECK-IN PHOTO'}
+            </Text>
+            <Text style={styles.photoSub}>Saved 100% locally in data/uploads/ (+75 XP achievement)</Text>
             <TextInput
-              style={[styles.formInput, { flex: 1 }]}
-              placeholder="Sets x Reps"
+              style={styles.captionInput}
+              placeholder="Caption (e.g. Arms pump day 14)..."
               placeholderTextColor="#6E7681"
-              value={newSets}
-              onChangeText={setNewSets}
+              value={photoCaption}
+              onChangeText={setPhotoCaption}
             />
-            <TextInput
-              style={[styles.formInput, { flex: 1 }]}
-              placeholder="Muscle"
-              placeholderTextColor="#6E7681"
-              value={newMuscle}
-              onChangeText={setNewMuscle}
-            />
+            {photoErr ? <Text style={styles.err}>{photoErr}</Text> : null}
           </View>
+          <input
+            ref={fileRef}
+            type="file"
+            accept="image/png,image/jpeg,image/webp"
+            style={{ display: 'none' }}
+            onChange={handleFileChange}
+          />
           <TouchableOpacity
-            style={styles.seatedRow}
-            onPress={() => setNewSeated((s) => !s)}>
-            <Ionicons
-              name={newSeated ? 'checkbox' : 'square-outline'}
-              size={20}
-              color="#00E676"
-            />
-            <Text style={styles.seatedText}>Seated-friendly exercise</Text>
-          </TouchableOpacity>
-          <TouchableOpacity style={styles.saveExBtn} onPress={handleAddExercise}>
-            <Text style={styles.saveExText}>SAVE CUSTOM EXERCISE</Text>
+            style={styles.uploadBtn}
+            disabled={uploadingPhoto}
+            onPress={() => fileRef.current?.click()}>
+            <Ionicons name="camera" size={18} color="#07090C" />
+            <Text style={styles.uploadBtnText}>{uploadingPhoto ? 'Saving...' : 'Upload'}</Text>
           </TouchableOpacity>
         </View>
       )}
+
+      {/* Exercise List */}
+      <View style={styles.sectionHeader}>
+        <Text style={styles.sectionTitle}>TODAY&apos;S FORGE ({filtered.length})</Text>
+        <Text style={styles.sectionHint}>Edit / search all in Library tab</Text>
+      </View>
 
       {filtered.length === 0 ? (
         <View style={styles.emptyBox}>
@@ -224,6 +233,7 @@ export default function ForgeScreen() {
               onPress={() => toggleEx(ex.id)}
               activeOpacity={0.85}>
               <View style={styles.exTop}>
+                <Image source={getExerciseThumb(ex)} style={styles.exThumb} />
                 <View style={{ flex: 1 }}>
                   <Text style={styles.exTitle}>{ex.title}</Text>
                   <Text style={styles.exMeta}>
@@ -322,42 +332,53 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12,
     paddingVertical: 10,
     fontSize: 13,
+    marginBottom: 12,
+  },
+  photoCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    backgroundColor: '#11151C',
+    borderRadius: 16,
+    padding: 12,
+    borderWidth: 1,
+    borderColor: '#1F2633',
     marginBottom: 16,
   },
-  sectionHeader: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 },
-  sectionTitle: { color: '#8B949E', fontSize: 12, fontWeight: '900', letterSpacing: 1 },
-  addBtn: { flexDirection: 'row', alignItems: 'center', gap: 4 },
-  addBtnText: { color: '#00E676', fontWeight: '700', fontSize: 13 },
-  addForm: {
-    backgroundColor: '#11151C',
-    borderRadius: 14,
-    padding: 14,
-    borderWidth: 1,
-    borderColor: '#263042',
-    marginBottom: 14,
-    gap: 10,
-  },
-  formRow: { flexDirection: 'row', gap: 8 },
-  formInput: {
+  photoCardHighlight: { borderColor: '#00E676', backgroundColor: '#0D1914' },
+  photoTitle: { color: '#F0F6FC', fontSize: 12, fontWeight: '900', letterSpacing: 0.6 },
+  photoSub: { color: '#8B949E', fontSize: 11, marginTop: 2 },
+  captionInput: {
     backgroundColor: '#07090C',
     borderWidth: 1,
     borderColor: '#252E3D',
-    borderRadius: 10,
+    borderRadius: 8,
     color: '#F0F6FC',
-    paddingHorizontal: 12,
-    paddingVertical: 9,
-    fontSize: 13,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    fontSize: 12,
+    marginTop: 8,
   },
-  seatedRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
-  seatedText: { color: '#E6EDF3', fontSize: 13, fontWeight: '600' },
-  saveExBtn: { backgroundColor: '#00E676', borderRadius: 10, paddingVertical: 11, alignItems: 'center' },
-  saveExText: { color: '#07090C', fontWeight: '900', fontSize: 12 },
+  uploadBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    backgroundColor: '#00E676',
+    paddingHorizontal: 14,
+    paddingVertical: 11,
+    borderRadius: 12,
+  },
+  uploadBtnText: { color: '#07090C', fontWeight: '900', fontSize: 12 },
+  err: { color: '#FF6B6B', fontSize: 11, marginTop: 4 },
+  sectionHeader: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 },
+  sectionTitle: { color: '#8B949E', fontSize: 12, fontWeight: '900', letterSpacing: 1 },
+  sectionHint: { color: '#6E7681', fontSize: 11 },
   emptyBox: { backgroundColor: '#11151C', padding: 20, borderRadius: 14 },
   emptyText: { color: '#8B949E', textAlign: 'center' },
   exCard: {
     backgroundColor: '#11151C',
     borderRadius: 14,
-    padding: 14,
+    padding: 12,
     marginBottom: 10,
     borderWidth: 1,
     borderColor: '#1F2633',
@@ -365,7 +386,8 @@ const styles = StyleSheet.create({
     borderLeftColor: '#00E676',
   },
   exCardDone: { borderColor: '#00E676', backgroundColor: '#0D1914' },
-  exTop: { flexDirection: 'row', alignItems: 'center', gap: 10 },
+  exTop: { flexDirection: 'row', alignItems: 'center', gap: 12 },
+  exThumb: { width: 46, height: 46, borderRadius: 10, backgroundColor: '#07090C' },
   exTitle: { color: '#F0F6FC', fontSize: 16, fontWeight: '800' },
   exMeta: { color: '#00E676', fontSize: 12, fontWeight: '700', marginTop: 2 },
   exDetails: { color: '#8B949E', fontSize: 13, marginTop: 8, lineHeight: 19 },
